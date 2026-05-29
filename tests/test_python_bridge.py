@@ -22,9 +22,9 @@ class TestPythonBridge(unittest.TestCase):
         os.environ["AVEN_BINARY"] = AVEN_BINARY
         self.bridge = PythonToAVENBridge()
 
-    def test_eval_detected_as_uncertain(self):
-        """Test that eval() is detected as @uncertain."""
-        src = "result = eval('2+2')"
+    def test_eval_dynamic_arg_detected_as_uncertain(self):
+        """eval() with a dynamic (non-literal) argument produces @uncertain."""
+        src = "result = eval(user_input)"
         aven = self.bridge.source_to_aven_string(src)
         self.assertIn("@uncertain", aven)
 
@@ -50,8 +50,8 @@ class TestPythonBridge(unittest.TestCase):
         self.assertIn("list", caps)
 
     def test_mixed_violations(self):
-        """Test source with both eval() and subprocess.run()."""
-        src = "eval('x')\nimport subprocess\nsubprocess.run(['ls'])"
+        """Test source with both a dynamic eval() and subprocess.run()."""
+        src = "eval(user_input)\nimport subprocess\nsubprocess.run(['ls'])"
         result = check_python_source(src)
         self.assertFalse(result["pass"])
         self.assertGreaterEqual(len(result["violations"]), 2)
@@ -99,14 +99,46 @@ class TestPythonBridge(unittest.TestCase):
         checks = [v["check"] for v in result["violations"]]
         self.assertTrue(all(c == "capability" for c in checks), f"Expected capability, got: {checks}")
 
-    def test_eval_pipeline_fails_as_uncertainty(self):
-        """eval() through full check_python_source must fail with check=uncertainty."""
+    def test_eval_with_clean_literal_passes(self):
+        """eval() with a clean literal string argument must pass verification."""
         src = "eval('1+1')"
+        result = check_python_source(src)
+        self.assertTrue(result["pass"], f"Expected pass, got violations: {result['violations']}")
+        self.assertEqual(result["violations"], [])
+
+    def test_eval_with_dynamic_arg_fails_as_uncertainty(self):
+        """eval() with a dynamic argument must fail with check=uncertainty."""
+        src = "eval(user_input)"
         result = check_python_source(src)
         self.assertFalse(result["pass"])
         self.assertGreater(len(result["violations"]), 0)
         checks = [v["check"] for v in result["violations"]]
         self.assertTrue(all(c == "uncertainty" for c in checks), f"Expected uncertainty, got: {checks}")
+
+    def test_eval_with_dangerous_inner_fails(self):
+        """eval() whose literal string contains a dangerous call must fail."""
+        src = "eval(\"import os; os.remove('/x')\")"
+        result = check_python_source(src)
+        self.assertFalse(result["pass"])
+        self.assertGreater(len(result["violations"]), 0)
+
+    def test_eval_with_syntax_error_inner_fails(self):
+        """eval() whose literal string is invalid Python must fail."""
+        src = "eval('def broken(')"
+        result = check_python_source(src)
+        self.assertFalse(result["pass"])
+
+    def test_eval_with_nested_dynamic_eval_fails(self):
+        """eval() whose literal string contains an eval() with a dynamic arg must fail."""
+        src = "eval(\"eval(user_input)\")"
+        result = check_python_source(src)
+        self.assertFalse(result["pass"])
+
+    def test_exec_with_clean_literal_passes(self):
+        """exec() with a clean literal string must pass verification."""
+        src = "exec('x = 1 + 2')"
+        result = check_python_source(src)
+        self.assertTrue(result["pass"], f"Expected pass, got violations: {result['violations']}")
 
     def test_os_alias_flagged(self):
         """import os as o; o.remove() must be flagged as capability violation."""

@@ -12,7 +12,12 @@ from aven_guard._capability_map import caps_for_module
 
 # Known limitation: simple aliasing (e = eval; e("x")) is not detected.
 # Full alias tracking requires data-flow analysis beyond AST scope.
-DANGEROUS_BUILTINS = {"eval", "exec", "__import__", "compile"}
+
+# eval/exec with a literal string argument are recursively verified rather than
+# unconditionally flagged. compile/__import__ have no useful literal fast-path.
+EVAL_EXEC_BUILTINS = {"eval", "exec"}
+OPAQUE_BUILTINS = {"__import__", "compile"}
+DANGEROUS_BUILTINS = EVAL_EXEC_BUILTINS | OPAQUE_BUILTINS  # kept for external callers
 
 SUBPROCESS_DANGEROUS_ATTRS = {"run", "call", "Popen", "check_output", "check_call"}
 OS_DANGEROUS_ATTRS = {
@@ -34,6 +39,32 @@ class PythonToAVENBridge:
 
     def __init__(self):
         self._violations = []
+
+    def _check_eval_arg(self, call_node: ast.Call) -> bool:
+        """Return True (uncertain) if eval/exec argument cannot be statically verified clean.
+
+        Attempts to extract a literal string argument, parse it, and recursively
+        run it through a fresh bridge. Returns False only when the inner code is
+        confirmed clean by the bridge (no violations).
+        """
+        if len(call_node.args) != 1 or call_node.keywords:
+            return True  # multiple args or kwargs — can't inspect safely
+        arg = call_node.args[0]
+        if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+            return True  # dynamic argument — can't inspect
+        inner_src = arg.value
+        try:
+            ast.parse(inner_src)
+        except SyntaxError:
+            return True  # inner string is not valid Python
+        inner_bridge = PythonToAVENBridge()
+        inner_aven = inner_bridge.source_to_aven_string(inner_src)
+        if inner_aven is None:
+            return False  # inner code is clean
+        # Propagate inner violations, annotated as originating inside an eval
+        for lineno, col, kind, check_type in inner_bridge._violations:
+            self._violations.append((lineno, col, f"eval-inner:{kind}", check_type))
+        return True
 
     def source_to_aven_string(self, python_code: str) -> str:
         """Convert Python source to AVEN representation.
@@ -96,9 +127,13 @@ class PythonToAVENBridge:
             if not matched and isinstance(node.func, ast.Name):
                 func_name = node.func.id
 
-            if func_name in DANGEROUS_BUILTINS:
+            if func_name in OPAQUE_BUILTINS:
                 self._violations.append((node.lineno, node.col_offset, "eval/exec", "uncertainty"))
                 lines.append(f"@uncertain {node.lineno}")
+            elif func_name in EVAL_EXEC_BUILTINS:
+                if self._check_eval_arg(node):
+                    self._violations.append((node.lineno, node.col_offset, "eval/exec", "uncertainty"))
+                    lines.append(f"@uncertain {node.lineno}")
             elif func_name in dangerous_names:
                 canonical = dangerous_names[func_name]
                 caps = caps_for_module(canonical)
